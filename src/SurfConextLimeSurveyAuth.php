@@ -450,22 +450,28 @@ class SurfConextLimeSurveyAuth extends AuthPluginBase
     public function beforeLogout(): void
     {
         $oidcIDToken = $_SESSION['oidcIDToken'] ?? null;
+        $username = $this->getLogoutUsername();
 
-        if (!empty($oidcIDToken)) {
-            unset($_SESSION['oidcIDToken']);
+        if (empty($oidcIDToken)) {
+            $this->destroyLocalSession($username);
+            return;
+        }
 
-            $oidc = $this->getOIDCClient();
-            if ($oidc === null) {
-                return;
-            }
+        $oidc = $this->getOIDCClient();
+        $redirect = $this->get('postLogoutCallBackURL', null, null, false);
+        unset($_SESSION['oidcIDToken']);
 
-            try {
-                $oidc->signOut($oidcIDToken, $this->get('postLogoutCallBackURL', null, null, false));
-            } catch (OpenIDConnectClientException $e) {
-                $_SESSION = [];
-                Yii::app()->user->logout(true);
-                return;
-            }
+        // Remove local session rows before redirecting to the IdP (signOut() exits).
+        $this->destroyLocalSession($username);
+
+        if ($oidc === null) {
+            return;
+        }
+
+        try {
+            $oidc->signOut($oidcIDToken, $redirect);
+        } catch (OpenIDConnectClientException $e) {
+            return;
         }
     }
 
@@ -474,7 +480,107 @@ class SurfConextLimeSurveyAuth extends AuthPluginBase
      */
     public function afterLogout(): void
     {
+        // Covers normal logout and the post-logout callback from the IdP.
+        $this->destroyLocalSession(null);
         Yii::app()->getRequest()->redirect('/', true, 302);
+    }
+
+    /**
+     * Remove the local web session record and matching API session records.
+     */
+    private function destroyLocalSession(?string $username): void
+    {
+        $sessionId = (string) session_id();
+        $sessionTable = '{{sessions}}';
+
+        try {
+            $session = Yii::app()->getComponent('session');
+            $isStarted = session_status() === PHP_SESSION_ACTIVE;
+
+            if ($session !== null) {
+                if (property_exists($session, 'sessionTableName') && !empty($session->sessionTableName)) {
+                    $sessionTable = $session->sessionTableName;
+                }
+                if (method_exists($session, 'getIsStarted') && $session->getIsStarted()) {
+                    $isStarted = true;
+                }
+                if ($sessionId === '' && $isStarted && method_exists($session, 'getSessionID')) {
+                    $sessionId = (string) $session->getSessionID();
+                }
+                if ($isStarted && method_exists($session, 'destroy')) {
+                    $session->destroy();
+                } elseif ($isStarted && session_status() === PHP_SESSION_ACTIVE) {
+                    @session_destroy();
+                }
+            } elseif (session_status() === PHP_SESSION_ACTIVE) {
+                @session_destroy();
+            }
+        } catch (Throwable $e) {
+            // Session may already be closed or unavailable.
+        }
+
+        $sessionId = $sessionId !== '' ? $sessionId : (string) session_id();
+        $this->deleteSessionRow($sessionTable, $sessionId);
+        $this->cleanupApiSessionRecords($username, $sessionTable);
+    }
+
+    private function deleteSessionRow(string $sessionTable, string $sessionId): void
+    {
+        if ($sessionId === '' || Yii::app()->getComponent('db') === null) {
+            return;
+        }
+        foreach (array_unique([$sessionTable, '{{sessions}}']) as $table) {
+            try {
+                Yii::app()->db->createCommand()->delete($table, 'id=:id', [':id' => $sessionId]);
+            } catch (Throwable $e) {
+                // Table may not exist.
+            }
+        }
+    }
+
+    private function getLogoutUsername(): ?string
+    {
+        try {
+            $user = Yii::app()->getComponent('user', false);
+            if ($user !== null && !$user->getIsGuest()) {
+                $name = $user->getName();
+                if (is_string($name) && $name !== '') {
+                    return $name;
+                }
+            }
+        } catch (Throwable $e) {
+            // Ignore.
+        }
+        return null;
+    }
+
+    /**
+     * Best-effort cleanup for REST API Session-model rows (7-day expiry).
+     */
+    private function cleanupApiSessionRecords(?string $username, string $sessionTable): void
+    {
+        if ($username === null || $username === '') {
+            return;
+        }
+
+        try {
+            if (class_exists('Session', true)) {
+                Session::model()->deleteAll('data=:data', [':data' => $username]);
+            }
+        } catch (Throwable $e) {
+            // Fall back to table delete below.
+        }
+
+        // API session rows may be stored in a session table (data = username).
+        foreach (array_unique([$sessionTable, '{{session}}', '{{sessions}}']) as $table) {
+            try {
+                if (Yii::app()->getComponent('db') !== null) {
+                    Yii::app()->db->createCommand()->delete($table, 'data=:data', [':data' => $username]);
+                }
+            } catch (Throwable $e) {
+                // Table may not exist in this LimeSurvey version.
+            }
+        }
     }
 
     /**
