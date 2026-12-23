@@ -516,7 +516,8 @@ class SurfConextLimeSurveyAuth extends AuthPluginBase
                 @session_destroy();
             }
         } catch (Throwable $e) {
-            // Session may already be closed or unavailable.
+            // Prevent a failed destruction from persisting authenticated session data.
+            $_SESSION = [];
         }
 
         $sessionId = $sessionId !== '' ? $sessionId : (string) session_id();
